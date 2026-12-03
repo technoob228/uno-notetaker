@@ -5,7 +5,9 @@
 Needs the app's requirements (fastapi, httpx, PyJWT[crypto]); skipped without.
 The fake provider speaks what fishcode back/internal/api/oidc.go speaks:
 discovery, JWKS, authorize (code + state + iss), token (client_secret_basic,
-PKCE S256 checked), RS256 id_token with nonce/azp.
+PKCE S256 checked), id_token with nonce/azp signed RS256 (an RSA key) or ES384
+(a P-384 key, the console after 03.12.2026), or no id_token at all — then the
+person comes from userinfo (the console's OIDC_NO_ID_TOKEN_APPS).
 """
 import base64
 import hashlib
@@ -51,10 +53,15 @@ class FakeUno:
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.kid = "k1"
+        # The console after the key switch: EC P-384 / ES384. ec256 is a key the
+        # console never uses (P-256 is refused there) — the app must refuse it too.
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec_key = ec.generate_private_key(ec.SECP384R1())
+        self.ec256_key = ec.generate_private_key(ec.SECP256R1())
         self.codes: dict[str, dict] = {}
-        self.claims_override: dict = {}
-        self.sign_with_other_key = False
         self.token_calls = 0
+        self.userinfo_calls = 0
+        self.reset()
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -74,9 +81,12 @@ class FakeUno:
                 if u.path == "/oidc/.well-known/openid-configuration":
                     return self._json(200, fake.discovery())
                 if u.path == "/oidc/jwks":
-                    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(fake.key.public_key()))
-                    jwk.update(kid=fake.kid, use="sig", alg="RS256")
-                    return self._json(200, {"keys": [jwk]})
+                    return self._json(200, {"keys": fake.jwks()})
+                if u.path == "/oidc/userinfo":
+                    fake.userinfo_calls += 1
+                    if fake.userinfo_refuses or self.headers.get("Authorization", "") != "Bearer " + fake.access_token:
+                        return self._json(401, {"error": "invalid_token"})
+                    return self._json(200, fake.userinfo)
                 if u.path == "/oidc/authorize":
                     q = {k: v[0] for k, v in parse_qs(u.query).items()}
                     code = secrets.token_urlsafe(16)
@@ -111,20 +121,55 @@ class FakeUno:
                           "email": "owner@example.com", "iat": now, "exp": now + 600,
                           "nonce": q.get("nonce", ""), "token_use": "id"}
                 claims.update(fake.claims_override)
-                key = fake.other_key if fake.sign_with_other_key else fake.key
-                idt = jwt.encode(claims, key, algorithm="RS256", headers={"kid": fake.kid})
-                self._json(200, {"access_token": "at", "token_type": "Bearer", "expires_in": 600,
-                                 "id_token": idt, "scope": "openid email profile"})
+                answer = {"access_token": fake.access_token, "token_type": "Bearer", "expires_in": 600,
+                          "scope": "openid email profile"}
+                if not fake.omit_id_token:
+                    key, kid = fake.signer()
+                    if fake.sign_with_other_key:
+                        key = fake.other_key
+                    answer["id_token"] = jwt.encode(claims, key, algorithm=fake.header_alg or fake.alg,
+                                                    headers={"kid": kid})
+                self._json(200, answer)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.issuer = f"http://127.0.0.1:{self.server.server_address[1]}/oidc"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
+    def reset(self):
+        self.claims_override: dict = {}
+        self.sign_with_other_key = False
+        self.alg = "RS256"            # what the console signs with: RS256 | ES384 | ES256
+        self.header_alg = ""          # a token whose alg does not fit its key
+        self.publish_next = False     # JWKS also holds the next key (the hour before the switch)
+        self.omit_id_token = False    # the console's OIDC_NO_ID_TOKEN_APPS
+        self.access_token = "at"
+        self.userinfo_refuses = False
+        self.userinfo: dict = {"sub": OWNER_SUB, "email": "owner@example.com", "email_verified": True}
+
+    def signer(self):
+        return {"RS256": (self.key, self.kid), "ES384": (self.ec_key, "k-ec384"),
+                "ES256": (self.ec256_key, "k-ec256")}[self.alg]
+
+    def jwks(self):
+        jwt = self.jwt
+
+        def jwk(key, kid, alg):
+            algo = jwt.algorithms.RSAAlgorithm if alg == "RS256" else jwt.algorithms.ECAlgorithm
+            d = json.loads(algo.to_jwk(key.public_key()))
+            d.update(kid=kid, use="sig", alg=alg)
+            return d
+        key, kid = self.signer()
+        keys = [jwk(key, kid, self.alg)]
+        if self.publish_next and self.alg == "RS256":
+            keys.append(jwk(self.ec_key, "k-ec384", "ES384"))
+        return keys
+
     def discovery(self):
         i = self.issuer
         return {"issuer": i, "authorization_endpoint": i + "/authorize", "token_endpoint": i + "/token",
                 "userinfo_endpoint": i + "/userinfo", "jwks_uri": i + "/jwks",
-                "code_challenge_methods_supported": ["S256"], "id_token_signing_alg_values_supported": ["RS256"]}
+                "code_challenge_methods_supported": ["S256"],
+                "id_token_signing_alg_values_supported": [self.alg]}
 
     def env(self):
         return {"UNO_OIDC_ISSUER": self.issuer,
@@ -168,8 +213,7 @@ class SSOBase(unittest.TestCase):
         for p in self.patches:
             p.start()
         self.sso.reset_cache()
-        self.fake.claims_override = {}
-        self.fake.sign_with_other_key = False
+        self.fake.reset()
         self.c = self.TestClient(self.main.app, base_url=APP, follow_redirects=False)
 
     def tearDown(self):
@@ -302,6 +346,91 @@ class TestSignInWithUno(SSOBase):
 
     def test_signed_with_a_key_not_in_jwks(self):
         self.fake.sign_with_other_key = True
+        _, loc = self.go_to_uno()
+        self.assert_failed(self.callback(self.come_back(loc)), "token")
+
+    # ---- the console's key is P-384 / ES384 (after 03.12.2026) ----
+
+    def signed_in(self):
+        _, loc = self.go_to_uno()
+        r = self.callback(self.come_back(loc))
+        self.assertEqual(r.status_code, 303, r.text)
+        self.assertTrue(r.headers["location"].startswith("/auth/uno/done"), r.headers["location"])
+        self.assertEqual(self.c.get("/api/state").status_code, 200)
+
+    def test_es384_id_token(self):
+        self.fake.alg = "ES384"
+        self.signed_in()
+
+    def test_the_next_key_in_jwks_changes_nothing_before_the_switch(self):
+        self.fake.publish_next = True
+        self.signed_in()
+
+    def test_key_switch_while_the_app_is_running(self):
+        # Signed in with RS256 (keys cached), then the console switched to P-384:
+        # the unknown kid refetches JWKS once the refresh pause is over.
+        self.signed_in()
+        self.c.cookies.clear()
+        self.fake.alg = "ES384"
+        with mock.patch.object(self.sso, "JWKS_MIN_REFRESH", 0):
+            self.signed_in()
+
+    def test_p256_key_is_not_accepted(self):
+        self.fake.alg = "ES256"
+        _, loc = self.go_to_uno()
+        self.assert_failed(self.callback(self.come_back(loc)), "token")
+
+    def test_alg_must_fit_the_key(self):
+        # The key in JWKS is P-384, the token header says ES512.
+        self.fake.alg, self.fake.header_alg = "ES384", "ES512"
+        _, loc = self.go_to_uno()
+        self.assert_failed(self.callback(self.come_back(loc)), "token")
+
+    def test_es384_signed_with_a_key_not_in_jwks(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.fake.alg = "ES384"
+        self.fake.other_key, saved = ec.generate_private_key(ec.SECP384R1()), self.fake.other_key
+        self.fake.sign_with_other_key = True
+        try:
+            _, loc = self.go_to_uno()
+            self.assert_failed(self.callback(self.come_back(loc)), "token")
+        finally:
+            self.fake.other_key = saved
+
+    # ---- no id_token: the person comes from userinfo ----
+
+    def test_no_id_token_takes_the_person_from_userinfo(self):
+        self.fake.omit_id_token = True
+        before = self.fake.userinfo_calls
+        self.signed_in()
+        self.assertEqual(self.fake.userinfo_calls, before + 1)
+
+    def test_with_an_id_token_userinfo_is_not_asked(self):
+        before = self.fake.userinfo_calls
+        self.signed_in()
+        self.assertEqual(self.fake.userinfo_calls, before)
+
+    def test_userinfo_of_someone_else_is_refused(self):
+        self.fake.omit_id_token = True
+        self.fake.userinfo = {"sub": "uno-2606", "email": "guest@example.com"}
+        _, loc = self.go_to_uno()
+        self.assert_failed(self.callback(self.come_back(loc)), "not_owner")
+
+    def test_userinfo_refusing_the_access_token(self):
+        self.fake.omit_id_token = True
+        self.fake.userinfo_refuses = True
+        _, loc = self.go_to_uno()
+        self.assert_failed(self.callback(self.come_back(loc)), "token")
+
+    def test_userinfo_without_sub(self):
+        self.fake.omit_id_token = True
+        self.fake.userinfo = {"email": "owner@example.com"}
+        _, loc = self.go_to_uno()
+        self.assert_failed(self.callback(self.come_back(loc)), "token")
+
+    def test_no_id_token_and_no_access_token(self):
+        self.fake.omit_id_token = True
+        self.fake.access_token = ""
         _, loc = self.go_to_uno()
         self.assert_failed(self.callback(self.come_back(loc)), "token")
 

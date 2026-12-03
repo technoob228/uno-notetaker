@@ -10,9 +10,15 @@ Flow (authorization code + PKCE S256 + state + nonce):
   GET /auth/uno/start     → signed transaction cookie (state, nonce, verifier,
                             redirect_uri, next) → the provider's /authorize
   GET /auth/uno/callback  → check state/iss → code for tokens (client_secret)
-                            → id_token checked: RS256 with the provider's JWKS,
-                            iss, aud, azp, exp, nonce → the same session cookie
-                            as after the password → /auth/uno/done
+                            → id_token checked with the provider's JWKS (ES384
+                            for a P-384 key, RS256 for an RSA key — the
+                            algorithm follows the key, never the token), iss,
+                            aud, azp, exp, nonce → the same session cookie as
+                            after the password → /auth/uno/done.
+                            The console may send no id_token at all (its
+                            OIDC_NO_ID_TOKEN_APPS): then the person comes from
+                            its userinfo endpoint by the access token — no
+                            asymmetric signature is trusted.
   GET /auth/uno/done      → the cookie stuck? → the app; no (a browser that
                             blocks cookies in a frame) → the password page with
                             a hint, never a redirect loop.
@@ -85,13 +91,30 @@ def owner_sub() -> str:
 class Meta:
     authorization_endpoint: str
     token_endpoint: str
+    userinfo_endpoint: str
     jwks_uri: str
     pkce: bool
 
 
+# What signs the console's id_token, by key type: the algorithm is taken from
+# the key in JWKS, never from the token header alone (no algorithm confusion).
+# P-256 is deliberately not here: the console does not use it (03.12.2026).
+_EC_ALGS = {"P-384": "ES384", "P-521": "ES512"}
+
+
+def _key_alg(jwk: dict) -> str | None:
+    if jwk.get("use", "sig") != "sig":
+        return None
+    if jwk.get("kty") == "RSA":
+        return "RS256"
+    if jwk.get("kty") == "EC":
+        return _EC_ALGS.get(jwk.get("crv", ""))
+    return None
+
+
 _lock = threading.Lock()
 _meta: tuple[float, str, Meta] | None = None          # (fetched at, issuer, meta)
-_jwks: tuple[float, str, dict] | None = None          # (fetched at, jwks_uri, {kid: key})
+_jwks: tuple[float, str, dict] | None = None          # (fetched at, jwks_uri, {kid: (key, alg)})
 
 
 def reset_cache() -> None:
@@ -123,6 +146,7 @@ async def metadata(client: httpx.AsyncClient) -> Meta:
     m = Meta(
         authorization_endpoint=doc.get("authorization_endpoint") or _env("UNO_OIDC_AUTH_URL") or iss + "/authorize",
         token_endpoint=doc.get("token_endpoint") or _env("UNO_OIDC_TOKEN_URL") or iss + "/token",
+        userinfo_endpoint=doc.get("userinfo_endpoint") or _env("UNO_OIDC_USERINFO_URL") or iss + "/userinfo",
         jwks_uri=doc.get("jwks_uri") or iss + "/jwks",
         # The Uno console does S256 (and refuses plain). Without discovery we
         # know it is the Uno console — use it too.
@@ -135,6 +159,7 @@ async def metadata(client: httpx.AsyncClient) -> Meta:
 
 
 async def _signing_key(client: httpx.AsyncClient, jwks_uri: str, kid: str | None):
+    """The key for this kid and the algorithm that goes with it: (key, alg)."""
     global _jwks
 
     def pick(keys: dict):
@@ -155,8 +180,9 @@ async def _signing_key(client: httpx.AsyncClient, jwks_uri: str, kid: str | None
         r.raise_for_status()
         keys = {}
         for k in r.json().get("keys", []):
-            if k.get("kty") == "RSA" and k.get("use", "sig") == "sig":
-                keys[k.get("kid")] = jwt.PyJWK(k, algorithm="RS256").key
+            alg = _key_alg(k)
+            if alg:
+                keys[k.get("kid")] = (jwt.PyJWK(k, algorithm=alg).key, alg)
     except (httpx.HTTPError, ValueError, jwt.PyJWKError) as exc:
         raise SSOError("provider", f"JWKS {jwks_uri}: {exc}") from exc
     with _lock:
@@ -165,6 +191,33 @@ async def _signing_key(client: httpx.AsyncClient, jwks_uri: str, kid: str | None
     if k is None:
         raise SSOError("token", f"no signing key {kid!r} in the provider's JWKS")
     return k
+
+
+async def _userinfo(client: httpx.AsyncClient, meta: Meta, access_token: str) -> dict:
+    """The person from the console's userinfo endpoint — when it sent no id_token.
+
+    Nothing asymmetric is trusted here: the code was exchanged over our own
+    connection with the client secret, and the access token is checked by the
+    console itself. There is no nonce without an id_token, so the code must be
+    tied to this browser by PKCE."""
+    if not meta.pkce:
+        raise SSOError("token", "no id_token and the provider does not do PKCE")
+    if not access_token:
+        raise SSOError("token", "no id_token and no access_token")
+    try:
+        r = await client.get(meta.userinfo_endpoint, headers={"Authorization": "Bearer " + access_token,
+                                                              "Accept": "application/json"})
+    except httpx.HTTPError as exc:
+        raise SSOError("provider", f"userinfo endpoint: {exc}") from exc
+    if r.status_code != 200:
+        raise SSOError("token", f"userinfo endpoint {r.status_code}: {r.text[:200]}")
+    try:
+        claims = r.json()
+    except ValueError as exc:
+        raise SSOError("token", "userinfo endpoint answered not JSON") from exc
+    if not isinstance(claims, dict) or not isinstance(claims.get("sub"), str) or not claims["sub"]:
+        raise SSOError("token", "userinfo without sub")
+    return claims
 
 
 # ---- the signed transaction cookie --------------------------------------------
@@ -254,20 +307,21 @@ async def finish(params: dict, tx: dict | None) -> dict:
         if r.status_code != 200:
             raise SSOError("token", f"token endpoint {r.status_code}: {r.text[:200]}")
         try:
-            id_token = r.json().get("id_token", "")
-        except ValueError as exc:
+            answer = r.json()
+            id_token = answer.get("id_token", "")
+        except (ValueError, AttributeError) as exc:
             raise SSOError("token", "token endpoint answered not JSON") from exc
         if not id_token:
-            raise SSOError("token", "no id_token")
+            return await _userinfo(client, meta, answer.get("access_token", ""))
         try:
             header = jwt.get_unverified_header(id_token)
         except jwt.PyJWTError as exc:
             raise SSOError("token", f"id_token: {exc}") from exc
-        if header.get("alg") != "RS256":
-            raise SSOError("token", f"id_token alg {header.get('alg')!r}")
-        key = await _signing_key(client, meta.jwks_uri, header.get("kid"))
+        key, alg = await _signing_key(client, meta.jwks_uri, header.get("kid"))
+        if header.get("alg") != alg:
+            raise SSOError("token", f"id_token alg {header.get('alg')!r}, the key is for {alg}")
     try:
-        claims = jwt.decode(id_token, key, algorithms=["RS256"], audience=client_id(), issuer=iss,
+        claims = jwt.decode(id_token, key, algorithms=[alg], audience=client_id(), issuer=iss,
                             leeway=LEEWAY, options={"require": ["exp", "iat", "iss", "aud", "sub"]})
     except jwt.PyJWTError as exc:
         raise SSOError("token", f"id_token: {exc}") from exc
