@@ -2,6 +2,11 @@
 
 Meeting notes for your Uno computer — a small, self-hosted Granola / Otter.
 
+- **Sign in with Uno keeps working when Uno changes its sign-in key** (0.8.3):
+  the notetaker follows the key Uno publishes (RSA or the stronger P-384) and
+  can take the person's name and email straight from Uno instead of trusting a
+  signed token. Nothing to set up; older versions stop letting people in with
+  Uno once the key changes (the owner password still works).
 - **Plain words when Google refuses** (0.8.2): if Google Meet turns the bot away
   before it can ask to join, the notetaker says so instead of "nobody let it in".
   Links like `meet.google.com/meet/<code>` work too.
@@ -150,7 +155,11 @@ testdata/        TTS test meetings (RU/EN) + smoke.py (end-to-end over the API)
   Store registers each install as an OIDC client of the Uno console and passes
   them) the app goes straight to Uno — `/auth/uno/start` → the console →
   `/auth/uno/callback` (authorization code + PKCE S256, state, nonce; the
-  `id_token` is checked: RS256 against the console's JWKS, iss, aud/azp, exp).
+  `id_token` is checked against the console's JWKS, iss, aud/azp, exp; since
+  0.8.3 the algorithm follows the key the console publishes — RS256 for an RSA
+  key, ES384 / ES512 for P-384 / P-521, never P-256 — and when the console
+  sends no `id_token` the person is read from its userinfo endpoint with the
+  access token it has just issued for this code).
   The console lets in only the computer's owner and people they shared the app
   with. A good sign-in sets the same session cookie as the password. The
   password stays as the fallback: `/login?password=1` ("Use the owner
